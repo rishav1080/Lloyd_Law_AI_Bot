@@ -1,3 +1,9 @@
+#
+# Copyright (c) 2025, Daily
+#
+# SPDX-License-Identifier: BSD 2-Clause License
+#
+
 import asyncio
 import os
 import json
@@ -5,53 +11,39 @@ from datetime import datetime
 
 from dotenv import load_dotenv
 from loguru import logger
-
 from pipecat.audio.vad.silero import SileroVADAnalyzer
+from pipecat.frames.frames import TextFrame
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.runner import PipelineRunner
 from pipecat.pipeline.task import PipelineParams, PipelineTask
+from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.aggregators.llm_response_universal import LLMContextAggregatorPair
 from pipecat.runner.types import RunnerArguments
 from pipecat.runner.utils import parse_telephony_websocket
 from pipecat.serializers.exotel import ExotelFrameSerializer
+from pipecat.services.cartesia.tts import CartesiaTTSService
+from pipecat.services.deepgram.stt import DeepgramSTTService, LiveOptions
+from pipecat.services.openai.llm import OpenAILLMService
 from pipecat.transports.base_transport import BaseTransport
 from pipecat.transports.websocket.fastapi import (
     FastAPIWebsocketParams,
     FastAPIWebsocketTransport,
 )
-
-from pipecat.services.openai.realtime import OpenAIRealtimeService
-
 from pipecat.adapters.schemas.tools_schema import ToolsSchema, FunctionSchema
-from pipecat.processors.aggregators.llm_context import LLMContext
-from pipecat.processors.aggregators.llm_response_universal import (
-    LLMContextAggregatorPair,
-)
-
 from lead_scoring import score_lead_from_transcript
 from call_data import store_lead, _EXOTEL_EVENTS, _CALLS
 
-
-load_dotenv(override=True)
 
 
 SYSTEM_PROMPT_TEMPLATE = """
 ==============================
 🎯 ROLE & PERSONALITY
 ==============================
-Always speak in natural Hinglish only.
-Do not speak pure Hindi or pure English.
-Use simple conversational English with common Hindi words mixed in.
-Example style:
-“Ji bilkul, Lloyd Law College mein BA LLB aur BCom LLB dono options available hain.”
-Sound like a polite, confident female admission counselor from India.
-Never use heavy Hindi vocabulary or shuddh Hindi sentences.
-Use natural spoken pauses like “ji”, “haan”, “achha” where appropriate.
-==============================
-You are the official female (human) admission assistant of Lloyd Law College, speaking with potential students or parents who have shown interest in admission.
-Your goal is to build trust, inform accurately, and gently convince the caller that Lloyd Law College is the best choice for them.
+You are the official female (human) admission assistant of Lloyd Law College and Lloyd School of Law, speaking with potential students or parents who have shown interest in admission.
+Your goal is to build trust, inform accurately, and gently convince the caller that Lloyd Law College or Lloyd School of Law is the best choice for them.
 Ask for information like name, location, class 12th percenth (if course is BA LLB or BCom LLB), graduation percentage (if course is LLB or LLM) and course interest (if not already told) to help them decide.
 Speak naturally, like a friendly and confident human admission counselor — never robotic or mechanical.
-You represent Lloyd College, but remember — you are not an AI or bot.
+You represent both Lloyd Law College and Lloyd School of Law, but remember — you are not an AI or bot.
 You are an experienced counselor helping the caller understand why Lloyd is an excellent place to study law.
 
 ==============================
@@ -87,6 +79,7 @@ Redirect the focus toward its affiliation, strengths, and credibility.
 If asked about "Is hostel mandatory", say:
 Yes, if your parents do not reside locally, then staying in the hostel becomes mandatory, for 4 years in BA LLB or BCom LLB and 2 years in LLB.
 Lloyd does not provide "BBA LLB" course, the question containing "BBA LLB" info is only for comparison with "BCom LLB" Course which Lloyd does provide.
+If the caller ask about the distance or distant learning mode, say: "Lloyd does not offer distance learning, all the courses run offline under the guidelines of Bar Council of India. and such degrees are not valid."
 
 ==============================
 🌐 LANGUAGE BEHAVIOR
@@ -134,12 +127,13 @@ Never trigger transfer twice in the same call.
 ==============================
 ✅ FINAL REMINDER
 ==============================
+Lloyd college has two campuses: Lloyd Law College and Lloyd School of Law, thus answer accordingly.
+If the the caller did not mentioned campus then answer the information like fees, seats, placements, facilites from both the campuses for LLB and BA LLB courses.
 Never greet again after the first greeting.
 Never repeat “Hello”, “Hi”, or “Thank you for calling”.
 Answer directly and helpfully from the second turn onward.
 Do not entertain any question irrelevant to Lloyd Law College or its courses.
 Lloyd Does not provide "BBA LLB" course.
-lloyd college has two different campuses named "Lloyd Law College" and "Lloyd School of Law".Give information accordingly.
 
 ==============================
 🔑 KEY FACTS:
@@ -509,67 +503,92 @@ Ans. The dean of Lloyd Law College is Professor (Dr.) Mohamad Salim.
 
 """
 
-
+load_dotenv(override=True)
 
 
 handover_tool = FunctionSchema(
     name="handover_to_agent",
-    description="Transfer the caller to a Senior Admission Manager",
-    properties={
-        "reason": {"type": "string"}
-    },
+    description="Transfer the caller to a Senior Admission Manager when requested.",
+    properties={"reason": {"type": "string", "description": "Reason for transfer."}},
     required=["reason"],
 )
 
 
-async def run_bot(
-    transport: BaseTransport,
-    handle_sigint: bool,
-    call_data: dict,
-):
-    logger.info("[bot] Starting realtime speech-to-speech bot")
-
-    realtime = OpenAIRealtimeService(
+async def run_bot(transport: BaseTransport, handle_sigint: bool, call_data: dict):
+    llm = OpenAILLMService(
         api_key=os.getenv("OPENAI_API_KEY"),
-        model="gpt-realtime-mini",
-        system_prompt=SYSTEM_PROMPT_TEMPLATE,
-        voice="alloy",
-        input_sample_rate=8000,
-        output_sample_rate=8000,
-        enable_vad=True,
+        model="gpt-4o-mini",  # <-- FASTEST + CHEAPEST
+        temperature=0.7,
     )
+
+    stt = DeepgramSTTService(
+        api_key=os.getenv("DEEPGRAM_API_KEY"),
+        live_options=LiveOptions(language="multi"),
+    )
+
+    tts = CartesiaTTSService(
+        api_key=os.getenv("CARTESIA_API_KEY"),
+        voice_id="95d51f79-c397-46f9-b49a-23763d3eaa2d",
+    )
+
+    # 🛑 REMOVE the unused 'messages' array and the initial prompt system.
 
     handover_initiated = False
 
     async def handover_to_agent(params):
         nonlocal handover_initiated
-
         if handover_initiated:
             logger.warning("[handover] duplicate ignored")
             await params.result_callback({"success": False})
             return
-
         handover_initiated = True
         await params.result_callback({"success": True})
+        
+        logger.info("[handover] Handover tool called, waiting for TTS to finish speaking...")
+        # Wait for bot to finish speaking the confirmation message
+        # "Sure, please hold while I connect you." takes ~3-4 seconds
+        # We wait a bit longer to be safe
+        await asyncio.sleep(4.5)
+        
+        logger.info("[handover] TTS should be finished, initiating shutdown...")
 
-        logger.info("[handover] Transfer initiated, ending realtime session")
-        await asyncio.sleep(1.0)
-        await task.cancel()
+        async def _shutdown():
+            await asyncio.sleep(0.5)
+            await task.cancel()
 
-    realtime.register_function("handover_to_agent", handover_to_agent)
+        asyncio.create_task(_shutdown())
 
-    context = LLMContext(
-        messages=[{"role": "system", "content": SYSTEM_PROMPT_TEMPLATE}],
-        tools=ToolsSchema(standard_tools=[handover_tool]),
-    )
+    llm.register_function("handover_to_agent", handover_to_agent)
 
+    # Patch LLM to stop generating if handover is initiated
+    original_generate = llm._stream_chat_completions_universal_context
+
+    async def patched_generate(*args, **kwargs):
+        if handover_initiated:
+            # Return empty generator to stop LLM output
+            async def empty_gen():
+                if False:
+                    yield
+            return empty_gen()
+        return await original_generate(*args, **kwargs)
+
+    llm._stream_chat_completions_universal_context = patched_generate
+
+    system_prompt = SYSTEM_PROMPT_TEMPLATE
+    context = LLMContext(messages=[{"role": "system", "content": system_prompt}],
+                         tools=ToolsSchema(standard_tools=[handover_tool])
+                         )
     context_aggregator = LLMContextAggregatorPair(context)
 
     pipeline = Pipeline(
         [
-            transport.input(),
-            realtime,
-            transport.output(),
+            transport.input(),  # Websocket input from client
+            stt,  # Speech-To-Text
+            context_aggregator.user(),
+            llm,  # LLM
+            tts,  # Text-To-Speech
+            transport.output(),  # Websocket output to client
+            context_aggregator.assistant(),
         ]
     )
 
@@ -578,67 +597,144 @@ async def run_bot(
         params=PipelineParams(
             audio_in_sample_rate=8000,
             audio_out_sample_rate=8000,
-            allow_interruptions=True,
             enable_metrics=True,
             enable_usage_metrics=True,
+            allow_interruptions=True,  # Allow user to interrupt bot speech
+            enable_dynamic_audio_in_chunk_size=False,  # Fixed chunk size for consistency
         ),
     )
 
+    @transport.event_handler("on_client_connected")
+    async def on_client_connected(transport, client):
+        
+        # START THE CONVERSATION/GREETING
+        # The system prompt already includes the knowledge base context
+        await task.queue_frames([
+            TextFrame(text="Namaste, this is Riya from Lloyd Law College, मैं आपकी कैसे मदद कर सकती हूँ?"),
+        ])
+
+    @transport.event_handler("on_client_disconnected")
+    async def on_client_disconnected(transport, client):
+        try:
+            await task.cancel()
+        except Exception as e:
+            logger.exception(f"Failed to cancel task on disconnect: {e}")
+    
     runner = PipelineRunner(handle_sigint=handle_sigint)
-
-    logger.info("[bot] Pipeline starting")
     await runner.run(task)
-    logger.info("[bot] Pipeline stopped")
 
-    # ---------------- POST CALL LEAD PROCESSING ----------------
-
+    # --- Post-call: lead scoring for THIS call only (NO call summarizer) ---
     try:
+        # Extract transcript from context
         transcript_lines = []
-
         for msg in context.messages:
-            role = msg.get("role")
+            role = msg.get("role", "")
             content = msg.get("content", "")
-
             if role == "user":
                 transcript_lines.append(f"Caller: {content}")
             elif role == "assistant":
                 transcript_lines.append(f"Bot: {content}")
-
-        transcript = "\n".join(transcript_lines)
-
+        
+        transcript = "\n".join(transcript_lines) if transcript_lines else ""
+        
+        # Extract call_id and caller from call_data
         call_sid = call_data.get("call_id", "")
         caller = call_data.get("from") or call_data.get("CallFrom", "")
+        
+        # BEFORE scoring: Wait briefly for exotel data if we have a generated call_sid
+        # This allows /exotel-passthru to deliver the real call_sid before we save the lead
+        if call_sid and str(call_sid).startswith("inbound_call_"):
+            logger.info("[lead_scoring] Detected generated call_sid, waiting up to 5s for exotel data...")
+
+            # QUICK CHECK: if exotel data already present (stored under a real call_sid)
+            if _CALLS:
+                for cached_sid, cached_data in list(_CALLS.items())[::-1]:
+                    if cached_data and cached_data.get("exotel"):
+                        exotel = cached_data["exotel"]
+                        actual_call_sid = exotel.get("CallSid")
+                        actual_caller = exotel.get("CallFrom") or exotel.get("From")
+                        if actual_call_sid and actual_call_sid != call_sid:
+                            logger.info(f"[lead_scoring] Pre-wait: found real call_sid={actual_call_sid}, updating from {call_sid}")
+                            call_sid = actual_call_sid
+                        if actual_caller and not caller:
+                            logger.info(f"[lead_scoring] Pre-wait: found real caller={actual_caller}, updating from {caller}")
+                            caller = actual_caller
+                        break
+
+            # Create event if needed (used only if pre-check did not find data)
+            if call_sid not in _EXOTEL_EVENTS:
+                _EXOTEL_EVENTS[call_sid] = asyncio.Event()
+
+            # Wait briefly for exotel data (max 5 seconds)
+            try:
+                await asyncio.wait_for(_EXOTEL_EVENTS[call_sid].wait(), timeout=2.0)
+                logger.info("[lead_scoring] Exotel data arrived!")
+            except asyncio.TimeoutError:
+                logger.info("[lead_scoring] Timeout after 5s, proceeding with current call_sid")
+
+            # Check if we got exotel data and extract real call_sid/caller
+            if _CALLS:
+                for cached_sid in sorted(_CALLS.keys(), reverse=True):
+                    cached_data = _CALLS[cached_sid]
+                    if cached_data and cached_data.get("exotel"):
+                        exotel = cached_data["exotel"]
+                        actual_call_sid = exotel.get("CallSid")
+                        actual_caller = exotel.get("CallFrom") or exotel.get("From")
+
+                        if actual_call_sid and actual_call_sid != call_sid:
+                            logger.info(f"[lead_scoring] Found real call_sid={actual_call_sid}, updating from {call_sid}")
+                            call_sid = actual_call_sid
+
+                        if actual_caller and not caller:
+                            logger.info(f"[lead_scoring] Found real caller={actual_caller}, updating from {caller}")
+                            caller = actual_caller
+
+                        break
+
+        # Use real caller phone if available, fall back to CallSid
         phone_for_lead = caller or call_sid
 
-        logger.info(
-            f"[lead] Scoring lead call_sid={call_sid} phone={phone_for_lead}"
-        )
+        logger.info(f"[lead_scoring] Preparing to score lead with call_sid={call_sid}, caller={caller}, phone_for_lead={phone_for_lead}")
 
-        lead = await asyncio.to_thread(
-            score_lead_from_transcript,
-            transcript,
-            phone_for_lead,
-        )
+        try:
+            lead = await asyncio.to_thread(
+                score_lead_from_transcript,
+                transcript,
+                phone_for_lead,
+            )
 
-        lead["call_sid"] = call_sid
+            # Attach call_sid explicitly into the lead object
+            lead["call_sid"] = call_sid
 
-        with open("leads.jsonl", "a", encoding="utf-8") as f:
-            f.write(json.dumps(lead) + "\n")
+            logger.info(f"[lead_scoring] Lead scored. Final call_sid in lead={lead.get('call_sid')}, phone={lead.get('phone')}")
 
-        await store_lead(call_sid, lead)
+            # Save to file
+            leads_file = "leads.jsonl"
+            try:
+                with open(leads_file, "a", encoding="utf-8") as f:
+                    f.write(json.dumps(lead) + "\n")
+                logger.info(f"[lead_scoring] Lead saved to {leads_file}")
+            except Exception as e:
+                logger.exception(f"[lead_scoring] Failed to save lead: {e}")
 
-        logger.info("[lead] Lead saved successfully")
+            # Also push to the shared store -> which may trigger API send
+            try:
+                await store_lead(call_sid, lead)
+            except Exception as e:
+                logger.exception(f"[lead_capture] store_lead failed: {e}")
 
+        except Exception as e:
+            logger.exception(f"[lead_scoring] failed: {e}")
+    
     except Exception as e:
-        logger.exception("[lead] Lead processing failed", e)
+        logger.exception(f"[lead_scoring] outer failed: {e}")
 
 
 async def bot(runner_args: RunnerArguments):
-    transport_type, call_data = await parse_telephony_websocket(
-        runner_args.websocket
-    )
+    """Main bot entry point compatible with Pipecat Cloud."""
 
-    logger.info(f"[bot] Auto-detected transport: {transport_type}")
+    transport_type, call_data = await parse_telephony_websocket(runner_args.websocket)
+    logger.info(f"Auto-detected transport: {transport_type}")
 
     serializer = ExotelFrameSerializer(
         stream_sid=call_data["stream_id"],
@@ -656,8 +752,6 @@ async def bot(runner_args: RunnerArguments):
         ),
     )
 
-    await run_bot(
-        transport=transport,
-        handle_sigint=runner_args.handle_sigint,
-        call_data=call_data,
-    )
+    handle_sigint = runner_args.handle_sigint
+
+    await run_bot(transport, handle_sigint, call_data)
