@@ -8,7 +8,7 @@ from dotenv import load_dotenv
 import uvicorn
 from pipecat.runner.types import WebSocketRunnerArguments
 # Import bot from bot_speed
-from bot_realtime import bot
+from bot import bot
 from call_data import (store_exotel, get_exotel_data, _CALLS, store_inbound_call,
                        get_inbound_call, _INBOUND_CALLS, _CURRENT_INBOUND_CALL,
                        wait_for_exotel_data)
